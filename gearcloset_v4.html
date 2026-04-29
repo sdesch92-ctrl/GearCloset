@@ -1725,9 +1725,16 @@ function submitNewItem(){
     earned: '$0', rentals: '0', rating: '—', daysOut: '0'
   };
 
-  MY_GEAR.push(newItem);
+const user = await GC.auth.currentUser();
+if (!user) { showToast('Not signed in'); return; }
+const saved = await GC.listings.create(user.id, newItem);
+if (saved) {
+  MY_GEAR.push(saved);
   renderFan();
   closeModal('add-item-modal');
+} else {
+  showToast('Error saving — check console');
+}
 
   // Reset form
   uploadedFiles=[];
@@ -1942,11 +1949,15 @@ function toggleListingActive(btn) {
   renderFan();
 }
 
-function removeCurrentItem(){
+async function removeCurrentItem(){
   if(!activeGearId) return;
   // Remove from MY_GEAR
   const idx = MY_GEAR.findIndex(g => g.id === activeGearId);
-  if(idx !== -1) MY_GEAR.splice(idx,1);
+  if(idx !== -1) MY_GEAR.splice(idx, 1);
+const dbId = (MY_GEAR[idx] || {}).dbId || activeGearId;
+if (dbId && dbId.includes('-')) {
+  await GC.listings.remove(dbId);
+}
   // Remove from ALL_LISTINGS (mark as removed so browse views filter it out)
   const browseId = GEAR_TO_LISTING_MAP[activeGearId];
   if(browseId) {
@@ -1963,7 +1974,7 @@ function getActiveBrowseListings(listings) {
   return listings.filter(l => !l.paused && !l.removed);
 }
 
-function saveGearDetail(){
+async function saveGearDetail(){
   if(!activeGearId) return;
   const item = MY_GEAR.find(g => g.id === activeGearId);
   if(!item) return;
@@ -2024,9 +2035,12 @@ function saveGearDetail(){
   }
 
   // Rebuild fan so the price label updates in the fan card
-  renderFan();
-
-  showToast(`"${item.title}" saved`);
+const dbId = item.dbId || activeGearId;
+if (dbId && dbId.includes('-')) {  // real UUID, not legacy slug
+  await GC.listings.update(dbId, item);
+}
+renderFan();
+showToast(`"${item.title}" saved`);
 }
 
 /* Also wire up The Closet listing cards to open detail by item key */
@@ -2125,9 +2139,9 @@ function changeMcMonth(dir){
 /* ═══════════════════ ITEM-LEVEL CALENDAR ═══════════════════ */
 let itemCalYear=new Date().getFullYear(), itemCalMonth=new Date().getMonth();
 
-function buildItemCalendar(){
-  const grid=document.getElementById('item-cal-grid');
-  if(!grid)return;
+async function buildItemCalendar() {
+  const grid = document.getElementById('item-cal-grid');
+  if (!grid) return;
   document.getElementById('item-cal-month-lbl').textContent=MONTHS[itemCalMonth]+' '+itemCalYear;
   const days=['Su','Mo','Tu','We','Th','Fr','Sa'];
   grid.innerHTML='';
@@ -2137,13 +2151,22 @@ function buildItemCalendar(){
   const total=new Date(itemCalYear,itemCalMonth+1,0).getDate();
   const today=new Date();
 
-  const id=activeGearId;
-  const item=id?MY_GEAR.find(g=>g.id===id):null;
-  const itemLabel=item?item.title:'This item';
+  const id = activeGearId;
+  const item = id ? MY_GEAR.find(g => g.id === id) : null;
+  const dbId = item?.dbId || id;
 
-  const rentals=id?getRentalsForItem(id,itemCalYear,itemCalMonth):new Map();
-  const blackouts=id?getItemBlackoutSet(id,itemCalYear,itemCalMonth):new Set();
-  const gbo=getGlobalBlackoutSet(itemCalYear,itemCalMonth);
+  // Fetch from DB
+  const { blocked, rented } = dbId
+    ? await GC.availability.getForListing(dbId, itemCalYear, itemCalMonth)
+    : { blocked: new Set(), rented: [] };
+
+  const rentals = new Map();
+  rented.forEach(r => {
+    if (!rentals.has(r.day)) rentals.set(r.day, []);
+    rentals.get(r.day).push(r.name);
+  });
+  const blackouts = blocked;
+  const gbo = new Set(); // owner-level blackouts handled separately;
 
   for(let i=0;i<first;i++){const e=document.createElement('div');e.className='cal-d empty';grid.appendChild(e);}
 
@@ -2195,11 +2218,11 @@ function buildItemCalendar(){
   }
 }
 
-function changeItemMonth(dir){
+async function changeItemMonth(dir){
   itemCalMonth+=dir;
   if(itemCalMonth<0){itemCalMonth=11;itemCalYear--;}
   if(itemCalMonth>11){itemCalMonth=0;itemCalYear++;}
-  buildItemCalendar();
+  await buildItemCalendar();
 }
 
 /* ═══════════════════ PROFILE CALENDAR ═══════════════════ */
@@ -3015,15 +3038,42 @@ function rcSendHover(over) {
   btn.style.background = over ? 'var(--rust)' : 'var(--pine)';
 }
 
-function sendRentRequest() {
+async function sendRentRequest() {
   const insVal = document.querySelector('input[name="rc-insurance"]:checked')?.value || 'none';
-
-  // Hard block if insurance is required and none selected
-  if(currentListingRequiresInsurance && insVal === 'none') {
-    const warning = document.getElementById('rc-insurance-warning');
-    if(warning) { warning.style.display = 'block'; warning.scrollIntoView({ behavior:'smooth', block:'nearest' }); }
+  if (currentListingRequiresInsurance && insVal === 'none') {
+    document.getElementById('rc-insurance-warning').style.display = 'block';
     return;
   }
+
+  const user = await GC.auth.currentUser();
+  if (!user) { showToast('Not signed in'); return; }
+
+  const L = ALL_LISTINGS.find(l => l.id === currentDetailListingId || l.dbId === currentDetailListingId);
+  if (!L) return;
+
+  // Find owner ID — stored on the listing row from the DB join
+  const ownerId = L.owner_id || L.dbId; // owner_id populated by GC.listings._shape if you add it
+
+  const booking = await GC.bookings.create({
+    listingId: L.dbId || L.id,
+    renterId:  user.id,
+    ownerId:   ownerId,
+    startDate: renterCheckIn,
+    endDate:   renterCheckOut || renterCheckIn,
+    mode:      currentRentalMode,
+    window:    currentRentalMode === 'halfday' ? selectedHalfDayWindow : null,
+    rates:     currentListingRates,
+    message:   document.getElementById('rc-message')?.value || null,
+  });
+
+  if (booking) {
+    closeModal('rent-confirm-modal');
+    document.getElementById('rc-message').value = '';
+    showToast('Request sent! Owner will respond within 24 hours.');
+  } else {
+    showToast('Something went wrong — please try again');
+  }
+}
 
   closeModal('rent-confirm-modal');
   const msgEl = document.getElementById('rc-message');
@@ -3217,18 +3267,37 @@ const LISTING_DETAIL = {
   },
 };
 
-function openDetailPage(listingId, bg) {
+async function openDetailPage(listingId, bg) {
   const id = listingId || 'tent-rei';
   const background = bg || 'linear-gradient(135deg,#ddf0e8,#b5d4bf)';
   currentDetailListingId = id;
 
-  const L = ALL_LISTINGS.find(l => l.id === id) || ALL_LISTINGS[0];
-
-  // Guard: don't open paused or removed listings
-  if(L.paused || L.removed) {
-    showToast('This listing is currently unavailable');
-    return;
+  // Try DB first; fall back to local ALL_LISTINGS
+  let L = ALL_LISTINGS.find(l => l.id === id || l.dbId === id);
+  if (!L) {
+    L = await GC.listings.getDetail(id);
+    if (L) ALL_LISTINGS.push(L); // cache it
   }
+  if (!L) return;
+
+  if (L.paused || L.removed) { showToast('This listing is currently unavailable'); return; }
+
+  // Replace LISTING_DETAIL lookup with live DB data
+  const D = {
+    desc:     L.desc     || '',
+    specs:    L.specs    || [],     // already shaped from DB jsonb
+    includes: L.includes_arr || [],
+    rules:    L.rules_arr    || [],
+    reviews:  await GC.reviews.getForListing(L.dbId || id),
+  };
+
+  // Shape reviews for the existing renderer
+  D.reviews = D.reviews.map(r => ({
+    name: r.profiles?.display_name || 'Renter',
+    date: new Date(r.created_at).toLocaleDateString('en-US', { month:'long', year:'numeric' }),
+    tag:  L.category || 'Gear',
+    text: r.body,
+  }));
   currentDetailDailyRate = parseInt((L.price||'$22').replace('$','')) || 22;
   const D = LISTING_DETAIL[id] || LISTING_DETAIL.default;
 
@@ -3570,24 +3639,23 @@ function refineSearch() {
   if(query) executeSearch(query);
 }
 
-function executeSearch(query) {
-  let pool = getListingsForLocation(activeLocation);
-  if(pool.length < 3) pool = getActiveBrowseListings(ALL_LISTINGS);
+async function executeSearch(query) {
+  // Use DB search for real results; fall back to local scoring if DB is empty
+  const dbResults = await GC.listings.search(query, { city: activeLocation });
 
-  // Score and sort
-  let scored = pool.map(l => ({ ...l, _score: scoreMatch(l, query) }))
-                   .filter(l => l._score > 0);
+  let pool = dbResults.length > 0
+    ? dbResults
+    : getListingsForLocation(activeLocation);  // local fallback
 
-  // Apply category filter
-  if(searchFilterActive !== 'all') {
+  // Apply category filter chip
+  if (searchFilterActive !== 'all') {
     const keyMap = { camping:'tent', bikes:'bike', water:'kayak', snow:'ski', climbing:'climb', fishing:'fish' };
     const filterKey = keyMap[searchFilterActive];
-    if(filterKey) scored = scored.filter(l => l.category === filterKey);
+    if (filterKey) pool = pool.filter(l => l.svgKey === filterKey || l.category === filterKey);
   }
 
-  scored.sort((a,b) => b._score - a._score);
-  currentSearchResults = scored;
-  renderSearchResults(scored, query);
+  currentSearchResults = pool;
+  renderSearchResults(pool, query);
 }
 
 function sortResults(mode) {
@@ -3794,51 +3862,49 @@ function toggleAllMassBlockItems(checked){
   document.querySelectorAll('input[name="mass-block-item"]').forEach(cb=>cb.checked=checked);
 }
 
-function applyMassBlock(){
+async function applyMassBlock() {
   const startVal = document.getElementById('mass-block-start')?.value;
   const endVal   = document.getElementById('mass-block-end')?.value;
   const reason   = document.getElementById('mass-block-reason')?.value.trim() || 'Unavailable';
+  if (!startVal || !endVal) { showToast('Please set a start and end date'); return; }
 
-  if(!startVal || !endVal){
-    showToast('Please set a start and end date');
-    return;
-  }
-  const start = new Date(startVal + 'T00:00:00');
-  const end   = new Date(endVal   + 'T00:00:00');
-  if(end < start){ showToast('End date must be after start date'); return; }
+  const user = await GC.auth.currentUser();
+  if (!user) { showToast('Not signed in'); return; }
 
-  // Which items to apply to (for per-item blocks) — but we also set global
-  const checkedItems = [...document.querySelectorAll('input[name="mass-block-item"]:checked')].map(cb=>cb.value);
-
-  const cur = new Date(start);
-  while(cur <= end){
-    const yr  = cur.getFullYear();
-    const mo  = cur.getMonth();
-    const day = cur.getDate();
-    // Global block (shows as red on profile calendar, shown on item calendar as "mass blocked")
-    getGlobalBlackoutSet(yr, mo).add(day);
-    // Also apply per-item so item calendars know which items are blocked
-    checkedItems.forEach(id => getItemBlackoutSet(id, yr, mo).add(day));
-    cur.setDate(cur.getDate() + 1);
-  }
-
-  // Record range for summary
-  const rangeId = Date.now();
-  massBlockRanges.push({ id: rangeId, reason, start: startVal, end: endVal,
-    label: `${reason}: ${formatDate(start)} – ${formatDate(end)}` });
-
-  // Refresh all three calendars
-  buildMcCalendar();
-  buildProfileCalendar();
-  buildItemCalendar();
-  renderMassBlockSummary();
-
-  // Clear inputs
-  ['mass-block-start','mass-block-end','mass-block-reason'].forEach(id=>{
-    const el=document.getElementById(id); if(el) el.value='';
+  // 1. Write owner_blackout to DB
+  await GC.availability.createOwnerBlackout(user.id, {
+    startDate: startVal, endDate: endVal, reason
   });
 
-  showToast(`Blocked "${reason}" across ${checkedItems.length} item${checkedItems.length!==1?'s':''}`);
+  // 2. Also block per-item in listing_availability for each checked item
+  const checkedItems = [...document.querySelectorAll('input[name="mass-block-item"]:checked')]
+    .map(cb => MY_GEAR.find(g => g.id === cb.value))
+    .filter(Boolean);
+
+  const start = new Date(startVal + 'T00:00:00');
+  const end   = new Date(endVal   + 'T00:00:00');
+
+  for (const item of checkedItems) {
+    const dbId = item.dbId || item.id;
+    if (!dbId?.includes('-')) continue;
+    const cur = new Date(start);
+    while (cur <= end) {
+      await GC.availability.setBlocked(dbId, new Date(cur), true);
+      cur.setDate(cur.getDate() + 1);
+    }
+    // Also update local store for immediate calendar render
+    getGlobalBlackoutSet(cur.getFullYear(), cur.getMonth()).add(cur.getDate());
+  }
+
+  // 3. Refresh UI
+  massBlockRanges.push({ id: Date.now(), reason, start: startVal, end: endVal,
+    label: `${reason}: ${startVal} – ${endVal}` });
+  buildMcCalendar(); buildProfileCalendar(); buildItemCalendar();
+  renderMassBlockSummary();
+  ['mass-block-start','mass-block-end','mass-block-reason'].forEach(id => {
+    const el = document.getElementById(id); if (el) el.value = '';
+  });
+  showToast(`Blocked "${reason}" across ${checkedItems.length} item(s)`);
 }
 
 function removeMassBlockRange(rangeId){
@@ -3885,14 +3951,54 @@ function formatDate(d){
 }
 
 /* ═══════════════════ INIT ═══════════════════ */
+// ── Load real data after auth is confirmed ──────────────
+async function initAppData(user) {
+  // 1. Profile defaults → pre-fill new-item modal
+  const profile = await GC.profiles.get(user.id);
+  if (profile) Object.assign(profileDefaults, GC.profiles.toDefaults(profile));
+
+  // 2. Owner's own listings → fan + mass-block list
+  MY_GEAR = await GC.listings.getOwnerListings(user.id);
+
+  // 3. All active listings → browse feed + search
+  const allFromDb = await GC.listings.getAll();
+  // Merge into ALL_LISTINGS in place so existing render functions work
+  ALL_LISTINGS.length = 0;
+  allFromDb.forEach(l => ALL_LISTINGS.push(l));
+
+  // 4. Unread message count → nav badge
+  const unread = await GC.messages.getUnreadCount(user.id);
+  const badge  = document.querySelector('.nav-badge');
+  if (badge) badge.textContent = unread > 0 ? unread : '';
+
+  // 5. Owner blackouts → massBlockRanges
+  const blackouts = await GC.availability.getOwnerBlackouts(user.id);
+  massBlockRanges.length = 0;
+  blackouts.forEach(b => massBlockRanges.push({
+    id: b.id, reason: b.reason || 'Unavailable',
+    start: b.start_date, end: b.end_date,
+    label: `${b.reason}: ${b.start_date} – ${b.end_date}`,
+  }));
+
+  // 6. Build all calendars and UI
+  renderFan();
+  buildMcCalendar();
+  buildItemCalendar();
+  buildProfileCalendar();
+  populateMassBlockItems();
+  renderMassBlockSummary();
+}
+
+// Wire initAppData into the existing auth listener
+// (find onUserSignedIn and add one line at the end)
+//   onUserSignedIn(user) { ... initAppData(user); }
+
+// Fallback static build so the UI doesn't blank out before auth resolves
 buildMcCalendar();
 buildItemCalendar();
 buildProfileCalendar();
 renderFan();
-seedRentalData(); // seed demo rental/blackout data THEN rebuild calendars
-buildMcCalendar();
-buildProfileCalendar();
-populateMassBlockItems(); // populate mass-block item checkboxes
+populateMassBlockItems();
 
 // Pre-fill modal pickup/rules from profile defaults on open
 document.getElementById('add-item-modal').addEventListener('transitionend', function(){
@@ -4017,8 +4123,8 @@ document.getElementById('add-item-modal').addEventListener('transitionend', func
       - Supabase → Authentication → Providers → Google → Enable
       - Add your Google OAuth Client ID and Secret
 ════════════════════════════════════════════════════════════════ */
-const SUPABASE_URL  = 'YOUR_SUPABASE_PROJECT_URL';   // e.g. https://xyzabc.supabase.co
-const SUPABASE_ANON = 'YOUR_SUPABASE_ANON_KEY';      // starts with eyJ...
+const SUPABASE_URL  = 'https://ofjszwkydijnsytlzwvk.supabase.co';   
+const SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9manN6d2t5ZGlqbnN5dGx6d3ZrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc0NTYzMTIsImV4cCI6MjA5MzAzMjMxMn0.tlVEZA93m5u1TUZVomoP8HLT5FGQfrg6Ayy-PXMSaWo';      
 
 const { createClient } = supabase;
 const sb = createClient(SUPABASE_URL, SUPABASE_ANON);
@@ -4137,6 +4243,7 @@ function onUserSignedIn(user) {
   // Welcome toast (only on explicit sign-in, not session restore)
   const name = user.user_metadata?.full_name?.split(' ')[0] || '';
   showToast(name ? `Welcome back, ${name}!` : 'Signed in successfully');
+  initAppData(user);   // ← ADD THIS LINE
 }
 
 function onUserSignedOut() {
@@ -4154,6 +4261,433 @@ function onUserSignedOut() {
   document.getElementById('signin-password').value = '';
   switchAuthTab('signin');
 }
+  /* ═══════════════════════════════════════════════════════
+   GC — GearCloset Supabase data layer
+   All functions return plain JS objects shaped like the
+   existing MY_GEAR / ALL_LISTINGS arrays so existing
+   render functions work without changes.
+════════════════════════════════════════════════════════ */
+const GC = {
+
+  /* ── AUTH ─────────────────────────────────────────── */
+  auth: {
+    currentUser: () => sb.auth.getUser().then(r => r.data.user),
+  },
+
+  /* ── PROFILES ─────────────────────────────────────── */
+  profiles: {
+    async get(userId) {
+      const { data, error } = await sb
+        .from('profiles')
+        .select('*')
+        .eq('id', userId)
+        .single();
+      if (error) { console.error('profiles.get', error); return null; }
+      return data;
+    },
+    async update(userId, fields) {
+      const { error } = await sb
+        .from('profiles')
+        .update(fields)
+        .eq('id', userId);
+      if (error) console.error('profiles.update', error);
+    },
+    // Map DB profile → profileDefaults shape used by the modal
+    toDefaults(p) {
+      return {
+        pickupLoc:    p.default_pickup_location    || '',
+        cancelPolicy: p.default_cancellation_policy || 'moderate',
+        pickupRules:  p.default_pickup_instructions || '',
+        rentalRules:  p.default_rental_rules        || '',
+      };
+    },
+  },
+
+  /* ── LISTINGS ─────────────────────────────────────── */
+  listings: {
+    // Shape a DB row into the MY_GEAR / ALL_LISTINGS object format
+    _shape(row) {
+      return {
+        // Identity
+        id:          row.id,
+        dbId:        row.id,           // keep DB uuid alongside slug
+        // MY_GEAR fields
+        title:       row.title,
+        brand:       row.brand        || '',
+        model:       row.model        || '',
+        year:        row.manufacture_year?.toString() || '',
+        category:    row.categories?.name || '',
+        condition:   row.condition    || 'good',
+        desc:        row.description  || '',
+        includes:    (row.includes    || []).join(', '),
+        weekdayRate: row.price_day?.toString()     || '0',
+        weekendRate: row.price_weekend?.toString() || '0',
+        halfdayRate: row.price_halfday?.toString() || '0',
+        weeklyRate:  row.price_week?.toString()    || '0',
+        deposit:     row.deposit_amount?.toString() || '0',
+        pickupLoc:   row.pickup_location            || '',
+        pickupRules: row.pickup_instructions        || '',
+        rentalRules: (row.rental_rules || []).join('\n'),
+        cancelPolicy: row.cancellation_policy       || 'moderate',
+        // Display
+        svgKey:      row.categories?.svg_key        || 'tent',
+        bg:          row.bg_gradient || 'linear-gradient(145deg,#162b1f,#253d2e)',
+        status:      row.status === 'active' ? 'available' : row.status,
+        badge:       row.badge       || null,
+        tags:        row.tags        || [],
+        priceLabel:  `$${row.price_day} / day`,
+        // Stats
+        earned:      `$${row.total_earned?.toFixed(0) || 0}`,
+        rentals:     row.booking_count?.toString()   || '0',
+        rating:      row.rating_avg?.toString()      || '—',
+        daysOut:     row.total_days_rented?.toString() || '0',
+        // ALL_LISTINGS extra fields
+        loc:         row.location_neighborhood       || row.location_city || '',
+        city:        `${row.location_city}, ${row.location_state}`,
+        dist:        '—',             // computed client-side from lat/lng
+        location_lat: row.location_lat,
+        location_lng: row.location_lng,
+        price:       `$${row.price_day}`,
+        unit:        '/day',
+        weeklyDiscount: false,        // add a DB column if you need this
+        requiresInsurance: false,     // add a DB column if you need this
+        keywords:    row.search_keywords || [],
+        specs:       row.specs         || [],
+        includes_arr: row.includes     || [],
+        rules_arr:   row.rental_rules  || [],
+      };
+    },
+
+    async getOwnerListings(ownerId) {
+      const { data, error } = await sb
+        .from('listings')
+        .select('*, categories(name, svg_key)')
+        .eq('owner_id', ownerId)
+        .neq('status', 'archived')
+        .order('created_at', { ascending: false });
+      if (error) { console.error('listings.getOwnerListings', error); return []; }
+      return (data || []).map(this._shape);
+    },
+
+    async getAll({ categorySlug, city } = {}) {
+      let q = sb
+        .from('listings')
+        .select('*, categories(name, svg_key, slug)')
+        .eq('status', 'active');
+      if (categorySlug) q = q.eq('categories.slug', categorySlug);
+      if (city)         q = q.eq('location_city', city.split(',')[0].trim());
+      const { data, error } = await q.order('rating_avg', { ascending: false });
+      if (error) { console.error('listings.getAll', error); return []; }
+      return (data || []).map(this._shape);
+    },
+
+    async getDetail(listingId) {
+      const { data, error } = await sb
+        .from('listings')
+        .select('*, categories(name, svg_key), profiles(display_name, rating_avg, rating_count, verified, created_at, bio)')
+        .eq('id', listingId)
+        .single();
+      if (error) { console.error('listings.getDetail', error); return null; }
+      return this._shape(data);
+    },
+
+    async search(query, { city } = {}) {
+      // Uses Postgres full-text search on the search_keywords GIN index
+      let q = sb
+        .from('listings')
+        .select('*, categories(name, svg_key)')
+        .eq('status', 'active')
+        .contains('search_keywords', [query.toLowerCase()]);
+      if (city) q = q.eq('location_city', city.split(',')[0].trim());
+      const { data, error } = await q.order('rating_avg', { ascending: false });
+      if (error) { console.error('listings.search', error); return []; }
+      return (data || []).map(this._shape);
+    },
+
+    async create(ownerId, fields) {
+      const row = {
+        owner_id:             ownerId,
+        title:                fields.title,
+        description:          fields.desc,
+        brand:                fields.brand,
+        model:                fields.model,
+        manufacture_year:     fields.year ? parseInt(fields.year) : null,
+        condition:            (fields.condition || 'good').toLowerCase().replace(' ', '_'),
+        status:               'active',
+        price_day:            parseFloat(fields.weekdayRate) || 0,
+        price_weekend:        parseFloat(fields.weekendRate) || null,
+        price_halfday:        parseFloat(fields.halfdayRate) || null,
+        price_week:           parseFloat(fields.weeklyRate)  || null,
+        deposit_amount:       parseFloat(fields.deposit)     || 0,
+        pickup_location:      fields.pickupLoc,
+        pickup_instructions:  fields.pickupRules,
+        rental_rules:         fields.rentalRules ? fields.rentalRules.split('\n').filter(Boolean) : [],
+        cancellation_policy:  fields.cancelPolicy || 'moderate',
+        includes:             fields.includes ? fields.includes.split(',').map(s => s.trim()) : [],
+        bg_gradient:          fields.bg,
+        search_keywords:      [fields.title, fields.brand, fields.model, fields.category]
+                                .filter(Boolean)
+                                .map(s => s.toLowerCase()),
+        tags:                 [],
+      };
+      const { data, error } = await sb.from('listings').insert(row).select().single();
+      if (error) { console.error('listings.create', error); return null; }
+      return this._shape(data);
+    },
+
+    async update(listingId, fields) {
+      const row = {};
+      if (fields.title        != null) row.title               = fields.title;
+      if (fields.desc         != null) row.description         = fields.desc;
+      if (fields.brand        != null) row.brand               = fields.brand;
+      if (fields.model        != null) row.model               = fields.model;
+      if (fields.year         != null) row.manufacture_year    = parseInt(fields.year);
+      if (fields.weekdayRate  != null) row.price_day           = parseFloat(fields.weekdayRate);
+      if (fields.weekendRate  != null) row.price_weekend       = parseFloat(fields.weekendRate) || null;
+      if (fields.halfdayRate  != null) row.price_halfday       = parseFloat(fields.halfdayRate) || null;
+      if (fields.weeklyRate   != null) row.price_week          = parseFloat(fields.weeklyRate)  || null;
+      if (fields.deposit      != null) row.deposit_amount      = parseFloat(fields.deposit);
+      if (fields.pickupLoc    != null) row.pickup_location     = fields.pickupLoc;
+      if (fields.pickupRules  != null) row.pickup_instructions = fields.pickupRules;
+      if (fields.rentalRules  != null) row.rental_rules        = fields.rentalRules.split('\n').filter(Boolean);
+      if (fields.includes     != null) row.includes            = fields.includes.split(',').map(s=>s.trim());
+      if (fields.status       != null) row.status              = fields.status === 'available' ? 'active' : fields.status;
+      if (fields.bg           != null) row.bg_gradient         = fields.bg;
+      const { error } = await sb.from('listings').update(row).eq('id', listingId);
+      if (error) console.error('listings.update', error);
+    },
+
+    async remove(listingId) {
+      const { error } = await sb
+        .from('listings')
+        .update({ status: 'archived' })
+        .eq('id', listingId);
+      if (error) console.error('listings.remove', error);
+    },
+  },
+
+  /* ── AVAILABILITY ─────────────────────────────────── */
+  availability: {
+    async getForListing(listingId, year, monthIdx) {
+      // monthIdx is JS 0-based; convert to date range
+      const start = new Date(year, monthIdx, 1).toISOString().slice(0, 10);
+      const end   = new Date(year, monthIdx + 1, 0).toISOString().slice(0, 10);
+      const { data, error } = await sb
+        .from('listing_availability')
+        .select('date, is_blocked, note')
+        .eq('listing_id', listingId)
+        .gte('date', start)
+        .lte('date', end);
+      if (error) { console.error('availability.getForListing', error); return { blocked: new Set(), rented: [] }; }
+      const blocked = new Set();
+      const rented  = [];
+      (data || []).forEach(row => {
+        const d = new Date(row.date + 'T00:00:00').getDate();
+        if (row.is_blocked) blocked.add(d);
+        if (row.note?.startsWith('Booked')) rented.push({ day: d, name: row.note.replace('Booked — ', '') });
+      });
+      return { blocked, rented };
+    },
+
+    async setBlocked(listingId, date, blocked) {
+      const dateStr = date.toISOString().slice(0, 10);
+      if (blocked) {
+        await sb.from('listing_availability')
+          .upsert({ listing_id: listingId, date: dateStr, is_blocked: true }, { onConflict: 'listing_id,date' });
+      } else {
+        await sb.from('listing_availability')
+          .delete()
+          .eq('listing_id', listingId)
+          .eq('date', dateStr);
+      }
+    },
+
+    async createOwnerBlackout(ownerId, { startDate, endDate, reason }) {
+      const { error } = await sb.from('owner_blackouts').insert({
+        owner_id: ownerId, start_date: startDate, end_date: endDate, reason
+      });
+      if (error) console.error('availability.createOwnerBlackout', error);
+    },
+
+    async getOwnerBlackouts(ownerId) {
+      const { data, error } = await sb
+        .from('owner_blackouts')
+        .select('*')
+        .eq('owner_id', ownerId)
+        .gte('end_date', new Date().toISOString().slice(0, 10))
+        .order('start_date');
+      if (error) { console.error('availability.getOwnerBlackouts', error); return []; }
+      return data || [];
+    },
+
+    async deleteOwnerBlackout(blackoutId) {
+      await sb.from('owner_blackouts').delete().eq('id', blackoutId);
+    },
+  },
+
+  /* ── BOOKINGS ─────────────────────────────────────── */
+  bookings: {
+    async create({ listingId, renterId, ownerId, startDate, endDate, mode, window, rates, message }) {
+      const days     = Math.max(1, Math.round((endDate - startDate) / 86400000));
+      const subtotal = parseFloat((rates.weekday * days).toFixed(2));
+      const fee      = parseFloat((subtotal * 0.14).toFixed(2));
+      const total    = subtotal + fee + (rates.deposit || 0);
+      const { data: booking, error } = await sb.from('bookings').insert({
+        listing_id:      listingId,
+        renter_id:       renterId,
+        owner_id:        ownerId,
+        start_date:      startDate.toISOString().slice(0, 10),
+        end_date:        endDate.toISOString().slice(0, 10),
+        rental_mode:     mode,
+        halfday_window:  window || null,
+        price_day:       rates.weekday,
+        subtotal,
+        platform_fee:    fee,
+        deposit_amount:  rates.deposit || 0,
+        total_charged:   total,
+        special_requests: message || null,
+      }).select().single();
+      if (error) { console.error('bookings.create', error); return null; }
+      // Block the dates in listing_availability
+      const cur = new Date(startDate);
+      while (cur <= endDate) {
+        await GC.availability.setBlocked(listingId, new Date(cur), true);
+        cur.setDate(cur.getDate() + 1);
+      }
+      return booking;
+    },
+
+    async getForUser(userId) {
+      const { data, error } = await sb
+        .from('bookings')
+        .select('*, listings(title, bg_gradient, categories(svg_key)), profiles!bookings_owner_id_fkey(display_name)')
+        .or(`renter_id.eq.${userId},owner_id.eq.${userId}`)
+        .order('start_date', { ascending: false });
+      if (error) { console.error('bookings.getForUser', error); return []; }
+      return data || [];
+    },
+  },
+
+  /* ── MESSAGES ─────────────────────────────────────── */
+  messages: {
+    async getThreads(userId) {
+      // Get all bookings the user is party to, with latest message
+      const { data, error } = await sb
+        .from('bookings')
+        .select(`
+          id, status, start_date, end_date,
+          listings(title, bg_gradient, categories(svg_key)),
+          renter:profiles!bookings_renter_id_fkey(id, display_name, avatar_url),
+          owner:profiles!bookings_owner_id_fkey(id, display_name, avatar_url),
+          messages(body, created_at, read_at, sender_id)
+        `)
+        .or(`renter_id.eq.${userId},owner_id.eq.${userId}`)
+        .order('created_at', { referencedTable: 'messages', ascending: false });
+      if (error) { console.error('messages.getThreads', error); return []; }
+      return data || [];
+    },
+
+    async getForBooking(bookingId) {
+      const { data, error } = await sb
+        .from('messages')
+        .select('*, profiles(display_name, avatar_url)')
+        .eq('booking_id', bookingId)
+        .order('created_at', { ascending: true });
+      if (error) { console.error('messages.getForBooking', error); return []; }
+      return data || [];
+    },
+
+    async send(bookingId, senderId, body) {
+      const { data, error } = await sb.from('messages').insert({
+        booking_id: bookingId, sender_id: senderId, body
+      }).select().single();
+      if (error) { console.error('messages.send', error); return null; }
+      return data;
+    },
+
+    async markRead(bookingId, userId) {
+      await sb.from('messages')
+        .update({ read_at: new Date().toISOString() })
+        .eq('booking_id', bookingId)
+        .neq('sender_id', userId)
+        .is('read_at', null);
+    },
+
+    async getUnreadCount(userId) {
+      const { count, error } = await sb
+        .from('messages')
+        .select('id', { count: 'exact', head: true })
+        .is('read_at', null)
+        .neq('sender_id', userId);
+      // Note: this counts all unread — in production scope to user's bookings
+      return error ? 0 : (count || 0);
+    },
+
+    subscribeToThread(bookingId, callback) {
+      return sb
+        .channel(`thread:${bookingId}`)
+        .on('postgres_changes', {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'messages',
+          filter: `booking_id=eq.${bookingId}`,
+        }, payload => callback(payload.new))
+        .subscribe();
+    },
+  },
+
+  /* ── REVIEWS ─────────────────────────────────────── */
+  reviews: {
+    async getForListing(listingId) {
+      const { data, error } = await sb
+        .from('reviews')
+        .select('*, profiles(display_name, avatar_url)')
+        .eq('listing_id', listingId)
+        .eq('is_public', true)
+        .order('created_at', { ascending: false })
+        .limit(10);
+      if (error) { console.error('reviews.getForListing', error); return []; }
+      return data || [];
+    },
+  },
+
+  /* ── SAVED LISTINGS ───────────────────────────────── */
+  saved: {
+    async toggle(userId, listingId) {
+      const { data: existing } = await sb
+        .from('saved_listings')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('listing_id', listingId)
+        .single();
+      if (existing) {
+        await sb.from('saved_listings').delete().eq('id', existing.id);
+        return false; // now unsaved
+      } else {
+        await sb.from('saved_listings').insert({ user_id: userId, listing_id: listingId });
+        return true;  // now saved
+      }
+    },
+    async getAll(userId) {
+      const { data, error } = await sb
+        .from('saved_listings')
+        .select('listing_id')
+        .eq('user_id', userId);
+      if (error) return new Set();
+      return new Set((data || []).map(r => r.listing_id));
+    },
+  },
+
+  /* ── UTILITIES ────────────────────────────────────── */
+  distanceMiles(lat1, lng1, lat2, lng2) {
+    if (!lat1 || !lat2) return null;
+    const R = 3958.8;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLng = (lng2 - lng1) * Math.PI / 180;
+    const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180) * Math.cos(lat2*Math.PI/180) * Math.sin(dLng/2)**2;
+    return (R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a))).toFixed(1);
+  },
+};
 </script>
 
 </body>
